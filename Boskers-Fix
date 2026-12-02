@@ -1,0 +1,916 @@
+
+-- Bosker's Dih v2.0 (demo) | by Blot Jr.
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local HttpService = game:GetService("HttpService")
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+
+-- = CONFIG (все включено по умолчанию) =
+local config = {
+    autoMode = true,
+    killMonsters = true,
+    espEntities = true,
+    autoItems = true,
+    autoHeal = true,
+}
+
+local SAVE = "boskers_config.json"
+local function saveConfig()
+    pcall(function()
+        if writefile then writefile(SAVE, HttpService:JSONEncode(config)) end
+    end)
+end
+pcall(function()
+    if isfile and isfile(SAVE) then
+        for k, v in pairs(HttpService:JSONDecode(readfile(SAVE))) do
+            if config[k] ~= nil and type(v) == "boolean" then config[k] = v end
+        end
+    end
+end)
+
+local ELEVATOR_POS = Vector3.new(-421.726227, 181.987198, 119.067085)
+local ITEMS = { "SkillcheckCandy" }
+local PICKUPS = { Data = true, Band = true, Bandaid = true, Bandage = true }
+local ALWAYS_PICKUP = { Data = true } -- собирается даже при полном инвентаре
+local THREAT_RADIUS = 32
+local PICKUP_RETRY_LIMIT = 5
+local PICKUP_COOLDOWN = 12
+
+-- = REMOTES + HOOK (всегда включён) =
+local Events = ReplicatedStorage:FindFirstChild("Events")
+local FalledRemote = Events and Events:FindFirstChild("Falled")
+local SkillRemote = Events and Events:FindFirstChild("SkillCheck")
+
+if not _G.BoskersHooked and FalledRemote and SkillRemote and hookmetamethod then
+    _G.BoskersHooked = true
+    local old
+    old = hookmetamethod(game, "__namecall", function(self, ...)
+        if self == FalledRemote and getnamecallmethod() == "FireServer" and not checkcaller() then
+            local arg = ...
+            task.spawn(function() SkillRemote:FireServer(arg, true) end)
+            return
+        end
+        return old(self, ...)
+    end)
+end
+
+-- = HELPERS =
+local function getHRP()
+    local c = LocalPlayer.Character
+    return c and c:FindFirstChild("HumanoidRootPart")
+end
+
+local function floorChild(name)
+    local f = workspace:FindFirstChild("CurrentFloor")
+    return f and f:FindFirstChild(name)
+end
+
+local function safeTP(pos)
+    local hrp = getHRP()
+    if not hrp then return end
+    hrp.AssemblyLinearVelocity = Vector3.zero
+    hrp.AssemblyAngularVelocity = Vector3.zero
+    hrp.CFrame = CFrame.new(pos + Vector3.new(0, 3, 0))
+end
+
+local function modelPos(m)
+    local p = m.PrimaryPart or m:FindFirstChildWhichIsA("BasePart", true)
+    return p and p.Position or m:GetPivot().Position
+end
+
+local function valvePos(gen)
+    local v = gen:FindFirstChild("Valve", true)
+    if v and v:IsA("BasePart") then return v.Position end
+    return modelPos(gen)
+end
+
+local function clearNearbyMonsters(centerPos, radius)
+    local monsters = floorChild("Monsters")
+    if not monsters then return end
+    for _, m in ipairs(monsters:GetChildren()) do
+        if m:IsA("Model") then
+            local pos = modelPos(m)
+            if not centerPos or (pos - centerPos).Magnitude <= (radius or THREAT_RADIUS) then
+                pcall(function() m:Destroy() end)
+            end
+        end
+    end
+end
+
+local function getPlayerInv()
+    local ap = floorChild("AlivePlayers")
+    local me = ap and ap:FindFirstChild(LocalPlayer.Name)
+    return me and me:FindFirstChild("Inv")
+end
+
+local function getInvCount()
+    local inv = getPlayerInv()
+    if not inv then return nil, nil end
+    local count = 0
+    local maxSlots = tonumber(inv:GetAttribute("MaxSlots") or inv:GetAttribute("Capacity") or inv:GetAttribute("Max"))
+    for _, c in ipairs(inv:GetChildren()) do
+        if not c:IsA("Folder") and not c:IsA("Configuration") then
+            count = count + 1
+        end
+    end
+    return count, maxSlots
+end
+
+local function isInventoryFull()
+    local count, maxSlots = getInvCount()
+    if count and maxSlots and count >= maxSlots then
+        return true
+    end
+    return false
+end
+
+local GEN_NAMES = { Genorator = true, GenoratorBosker = true, GenoratorBe = true }
+local function getGenerators()
+    local list, seen = {}, {}
+    local floor = workspace:FindFirstChild("CurrentFloor")
+    if not floor then return list end
+    for _, o in ipairs(floor:GetDescendants()) do
+        if o:IsA("Model") and GEN_NAMES[o.Name] then
+            list[#list + 1] = o
+            seen[o] = true
+        end
+    end
+    -- запасной поиск: любая модель с Fill (например, аркадный генератор с другим именем)
+    for _, o in ipairs(floor:GetDescendants()) do
+        if o:IsA("NumberValue") and o.Name == "Fill" then
+            local m = o:FindFirstAncestorOfClass("Model")
+            if m and not seen[m] then
+                local dup = false
+                for g in pairs(seen) do
+                    if m:IsDescendantOf(g) or g:IsDescendantOf(m) then dup = true break end
+                end
+                if not dup then
+                    list[#list + 1] = m
+                    seen[m] = true
+                end
+            end
+        end
+    end
+    return list
+end
+
+-- триггер: значение Panic в CurrentFloor
+local function isPanic()
+    local p = floorChild("Panic")
+    return p ~= nil and p:IsA("BoolValue") and p.Value == true
+end
+
+local doneGens = setmetatable({}, { __mode = "k" })
+local stallCount = setmetatable({}, { __mode = "k" })
+
+local function isGenComplete(gen)
+    if not gen or not gen.Parent then return true end
+    if doneGens[gen] then return true end
+    local fill = gen:FindFirstChild("Fill", true)
+    if fill and fill:IsA("NumberValue") and fill.Value >= 100 then return true end
+    for _, p in ipairs(gen:GetDescendants()) do
+        if p:IsA("ProximityPrompt") and p.Enabled then
+            local t = p.ActionText:lower()
+            if t:find("extract") and not t:find("stop") then return false end
+        end
+    end
+    return true
+end
+
+local function fillOf(g)
+    local f = g:FindFirstChild("Fill", true)
+    return (f and f:IsA("NumberValue")) and math.floor(f.Value) or 0
+end
+
+-- Data и хилки (Data берётся даже с полным инвентарём; остальное при полном инвентаре пропускается)
+local skippedItems = setmetatable({}, { __mode = "k" })
+local itemAttempts = setmetatable({}, { __mode = "k" })
+
+local function isItemSkipped(obj)
+    local untilTime = skippedItems[obj]
+    if untilTime and os.clock() < untilTime then
+        return true
+    end
+    skippedItems[obj] = nil
+    return false
+end
+
+local function canPickupItem(obj)
+    if not obj or not obj:IsA("Model") or not PICKUPS[obj.Name] or isItemSkipped(obj) then
+        return false
+    end
+    if not ALWAYS_PICKUP[obj.Name] and isInventoryFull() then
+        return false
+    end
+    for _, d in ipairs(obj:GetDescendants()) do
+        if d:IsA("ProximityPrompt") and d.Enabled and d.ActionText:lower():find("pick") then
+            return true
+        end
+    end
+    return false
+end
+
+local function getData()
+    local list = {}
+    local items = floorChild("Items")
+    if not items then return list end
+    for _, o in ipairs(items:GetChildren()) do
+        if canPickupItem(o) then
+            list[#list + 1] = o
+        end
+    end
+    return list
+end
+
+local filling = {}
+local function instantFill(gen)
+    if filling[gen] or not SkillRemote then return end
+    filling[gen] = true
+    task.spawn(function()
+        local function fillValue()
+            local f = gen:FindFirstChild("Fill", true)
+            return (f and f:IsA("NumberValue")) and f.Value or 0
+        end
+
+        local startFill = fillValue()
+        local aborted = false
+
+        -- pcall: даже при ошибке флаг filling обязательно сбросится
+        local ok = pcall(function()
+            for _ = 1, 6 do
+                if not config.autoMode then aborted = true break end
+                if not gen.Parent or isGenComplete(gen) or fillValue() >= 99 or isPanic() then break end
+                if config.killMonsters then
+                    clearNearbyMonsters(valvePos(gen), THREAT_RADIUS)
+                end
+                safeTP(valvePos(gen))
+
+                for _, d in ipairs(gen:GetDescendants()) do
+                    if d:IsA("ProximityPrompt") and d.Enabled then
+                        local t = d.ActionText:lower()
+                        if t:find("extract") and not t:find("stop") then
+                            pcall(fireproximityprompt, d)
+                        end
+                    end
+                end
+
+                task.wait(0.03)
+                for _ = 1, 10 do
+                    if not config.autoMode then aborted = true break end
+                    if not gen.Parent or fillValue() >= 99 or isPanic() then break end
+                    if config.killMonsters then
+                        clearNearbyMonsters(valvePos(gen), 16)
+                    end
+                    pcall(function() SkillRemote:FireServer(gen, true) end)
+                    task.wait(0.01)
+                end
+                if aborted then break end
+            end
+        end)
+
+        -- "залипший" генератор считаем готовым только если у него нет Fill или он почти заполнен
+        if ok and not aborted then
+            local hasFill = gen:FindFirstChild("Fill", true) ~= nil
+            if fillValue() <= startFill and (not hasFill or startFill >= 90) then
+                stallCount[gen] = (stallCount[gen] or 0) + 1
+                if stallCount[gen] >= 3 then doneGens[gen] = true end
+            else
+                stallCount[gen] = 0
+            end
+        end
+
+        filling[gen] = nil
+    end)
+end
+
+local function spamInteract()
+    local hrp = getHRP()
+    if not hrp then return end
+    for _, o in ipairs(workspace:GetDescendants()) do
+        if o:IsA("ProximityPrompt") and o.Enabled and not o.ActionText:lower():find("extract") then
+            local par = o.Parent
+            local pos = par:IsA("BasePart") and par.Position or (par:IsA("Model") and par:GetPivot().Position)
+            if pos and (pos - hrp.Position).Magnitude <= 15 then
+                pcall(fireproximityprompt, o)
+            end
+        end
+    end
+end
+
+-- = BACKGROUND FEATURES (без переключателей) =
+
+-- мгновенные prompt'ы
+task.spawn(function()
+    while task.wait(2) do
+        local floor = workspace:FindFirstChild("CurrentFloor")
+        if floor then
+            for _, p in ipairs(floor:GetDescendants()) do
+                if p:IsA("ProximityPrompt") and p.HoldDuration > 0 then p.HoldDuration = 0 end
+            end
+        end
+    end
+end)
+
+-- anti-afk
+LocalPlayer.Idled:Connect(function()
+    local vu = game:GetService("VirtualUser")
+    vu:CaptureController()
+    vu:ClickButton2(Vector2.new())
+end)
+
+-- авто-скиллчек (окно игры)
+local handled = false
+RunService.Heartbeat:Connect(function()
+    local sk = PlayerGui:FindFirstChild("Skill")
+    local fr = sk and sk:FindFirstChild("SkillcheckFrame")
+    local sc = fr and fr:FindFirstChild("SkillCheck")
+    if fr and sc and fr.Visible and sc.Visible then
+        if not handled then
+            handled = true
+            local target
+            for _, g in ipairs(getGenerators()) do
+                local a = g:FindFirstChild("Active", true)
+                if a and a:IsA("BoolValue") and a.Value then target = g break end
+            end
+            if target and SkillRemote then SkillRemote:FireServer(target, true) end
+            fr.Visible = false; sc.Visible = false
+        end
+    else
+        handled = false
+    end
+end)
+
+-- ESP генераторов
+task.spawn(function()
+    while task.wait(0.5) do
+        for _, g in ipairs(getGenerators()) do
+            local hl = g:FindFirstChild("ESP_HL")
+            if not hl then
+                hl = Instance.new("Highlight")
+                hl.Name = "ESP_HL"
+                hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+                hl.Parent = g
+            end
+            hl.FillColor = isGenComplete(g) and Color3.new(1, 1, 1) or Color3.fromRGB(120, 120, 120)
+        end
+    end
+end)
+
+-- = УДАЛЕНИЕ МОНСТРОВ =
+local function isMonster(inst)
+    local p = inst.Parent
+    return p and p.Name == "Monsters" and p.Parent and p.Parent.Name == "CurrentFloor"
+end
+
+workspace.DescendantAdded:Connect(function(inst)
+    if config.killMonsters and isMonster(inst) then
+        pcall(function() inst:Destroy() end)
+    end
+end)
+
+RunService.Stepped:Connect(function()
+    if not config.killMonsters then return end
+    local folder = floorChild("Monsters")
+    if folder then
+        for _, c in ipairs(folder:GetChildren()) do
+            pcall(function() c:Destroy() end)
+        end
+    end
+end)
+
+-- = НОМЕР ЭТАЖА =
+local FLOOR_KEYS = { "floor", "level", "stage", "room", "depth" }
+local function keyMatches(name)
+    name = name:lower()
+    for _, k in ipairs(FLOOR_KEYS) do
+        if name:find(k, 1, true) then return true end
+    end
+end
+
+local function numOf(v)
+    if type(v) == "number" then return v end
+    if type(v) == "string" then return tonumber(v:match("%d+")) end
+end
+
+local function scanValues(root)
+    if not root then return nil end
+    for k, v in pairs(root:GetAttributes()) do
+        if keyMatches(k) then
+            local n = numOf(v)
+            if n then return n end
+        end
+    end
+    for _, c in ipairs(root:GetChildren()) do
+        if c:IsA("ValueBase") and keyMatches(c.Name) then
+            local n = numOf(c.Value)
+            if n then return n end
+        end
+    end
+end
+
+local function scanGui()
+    for _, d in ipairs(PlayerGui:GetDescendants()) do
+        if d:IsA("TextLabel") and d.Visible and d.Text ~= "" then
+            local n = d.Text:lower():match("floor%s*#?:?%s*(%d+)")
+            if n then return tonumber(n) end
+        end
+    end
+end
+
+local floorNumber, lastFloorScan = nil, 0
+local function getFloorNumber()
+    if tick() - lastFloorScan < 2 and floorNumber then return floorNumber end
+    lastFloorScan = tick()
+    floorNumber = scanValues(workspace:FindFirstChild("CurrentFloor"))
+        or scanValues(ReplicatedStorage)
+        or scanValues(workspace)
+        or scanValues(LocalPlayer)
+        or scanGui()
+    return floorNumber
+end
+
+-- = OPTIONAL FEATURES (с переключателями) =
+
+-- авто-предметы
+task.spawn(function()
+    while task.wait(8) do
+        if config.autoItems and Events and Events:FindFirstChild("UseItem") then
+            local ap = floorChild("AlivePlayers")
+            local me = ap and ap:FindFirstChild(LocalPlayer.Name)
+            local inv = me and me:FindFirstChild("Inv")
+            if inv then
+                for _, n in ipairs(ITEMS) do
+                    local it = inv:FindFirstChild(n)
+                    if it then pcall(function() Events.UseItem:FireServer(it) end) end
+                end
+            end
+        end
+    end
+end)
+
+-- авто-лечение: бандажи из инвентаря, если здоровье ниже максимума
+local HEAL_ITEMS = { "Bandage", "Bandaid", "Band" }
+
+-- здоровье в этой игре хранится в GUI: Gameui.Menu.Health.TextLabel ("100%")
+local function getHealthPercent()
+    local g = PlayerGui:FindFirstChild("Gameui")
+    local menu = g and g:FindFirstChild("Menu")
+    local hp = menu and menu:FindFirstChild("Health")
+    local lbl = hp and hp:FindFirstChild("TextLabel")
+    return lbl and tonumber(lbl.Text:match("[%d%.]+"))
+end
+task.spawn(function()
+    while task.wait(1) do
+        if config.autoHeal and Events and Events:FindFirstChild("UseItem") then
+            local pct = getHealthPercent()
+            if pct and pct > 0 and pct < 100 then
+                local inv = getPlayerInv()
+                if inv then
+                    for _, n in ipairs(HEAL_ITEMS) do
+                        local it = inv:FindFirstChild(n)
+                        if it then
+                            pcall(function() Events.UseItem:FireServer(it) end)
+                            task.wait(3) -- пауза между использованиями
+                            break
+                        end
+                    end
+                end
+            end
+        end
+    end
+end)
+
+-- ESP монстров и игроков
+local function tag(obj, color)
+    if not obj:FindFirstChild("ESP_Ent") then
+        local hl = Instance.new("Highlight")
+        hl.Name = "ESP_Ent"
+        hl.FillColor = color
+        hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+        hl.Parent = obj
+    end
+end
+task.spawn(function()
+    while task.wait(0.5) do
+        local monsters, alive = floorChild("Monsters"), floorChild("AlivePlayers")
+        if config.espEntities then
+            if monsters then
+                for _, m in ipairs(monsters:GetChildren()) do
+                    if m:IsA("Model") then tag(m, Color3.fromRGB(255, 50, 50)) end
+                end
+            end
+            if alive then
+                for _, p in ipairs(alive:GetChildren()) do
+                    if p:IsA("Model") and p.Name ~= LocalPlayer.Name then
+                        tag(p, Color3.fromRGB(80, 160, 255))
+                    end
+                end
+            end
+        else
+            for _, f in ipairs({ monsters, alive }) do
+                if f then
+                    for _, d in ipairs(f:GetDescendants()) do
+                        if d.Name == "ESP_Ent" then d:Destroy() end
+                    end
+                end
+            end
+        end
+    end
+end)
+
+-- = GUI =
+local prev = PlayerGui:FindFirstChild("BoskersDih")
+if prev then prev:Destroy() end
+
+local function mk(class, props, parent)
+    local o = Instance.new(class)
+    for k, v in pairs(props) do o[k] = v end
+    o.Parent = parent
+    return o
+end
+
+-- перетаскивание; onTap вызывается, если элемент нажали без движения
+local function makeDraggable(handle, target, onTap)
+    local dragging, moved, startIn, startPos
+    handle.InputBegan:Connect(function(i)
+        if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+            dragging, moved = true, false
+            startIn, startPos = i.Position, target.Position
+            i.Changed:Connect(function()
+                if i.UserInputState == Enum.UserInputState.End then
+                    if dragging and not moved and onTap then onTap() end
+                    dragging = false
+                end
+            end)
+        end
+    end)
+    UserInputService.InputChanged:Connect(function(i)
+        if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+            local d = i.Position - startIn
+            if d.Magnitude > 6 then moved = true end
+            if moved then
+                target.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+            end
+        end
+    end)
+end
+
+local TweenService = game:GetService("TweenService")
+local C = {
+    bg = Color3.fromRGB(17, 17, 22),
+    row = Color3.fromRGB(27, 27, 34),
+    line = Color3.fromRGB(46, 46, 58),
+    text = Color3.fromRGB(226, 226, 232),
+    dim = Color3.fromRGB(140, 140, 155),
+    off = Color3.fromRGB(58, 58, 70),
+    accent = Color3.fromRGB(120, 150, 255),
+}
+
+local gui = mk("ScreenGui", {
+    Name = "BoskersDih", ResetOnSpawn = false, IgnoreGuiInset = true, DisplayOrder = 999,
+}, PlayerGui)
+
+local openBtn = mk("TextButton", {
+    Size = UDim2.fromOffset(38, 38), Position = UDim2.new(0, 10, 0.45, 0),
+    BackgroundColor3 = C.bg, BorderSizePixel = 0, AutoButtonColor = false,
+    Text = "AUTO", TextColor3 = C.text, Font = Enum.Font.GothamBold, TextSize = 10, ZIndex = 10,
+}, gui)
+mk("UICorner", { CornerRadius = UDim.new(1, 0) }, openBtn)
+mk("UIStroke", { Color = C.accent, Thickness = 1.5 }, openBtn)
+
+local main = mk("Frame", {
+    Size = UDim2.fromOffset(190, 294), Position = UDim2.new(0, 58, 0.08, 0),
+    BackgroundColor3 = C.bg, BorderSizePixel = 0, Active = true, ZIndex = 10,
+}, gui)
+mk("UICorner", { CornerRadius = UDim.new(0, 10) }, main)
+mk("UIStroke", { Color = C.line, Thickness = 1 }, main)
+
+local title = mk("TextLabel", {
+    Size = UDim2.new(1, 0, 0, 26), BackgroundTransparency = 1, RichText = true,
+    Text = "Bosker's Dih  <font color=\"rgb(140,140,155)\" size=\"10\">v2.0 (demo)</font>",
+    TextColor3 = C.text, Font = Enum.Font.GothamBold, TextSize = 12, ZIndex = 11,
+}, main)
+mk("Frame", {
+    Size = UDim2.new(1, -16, 0, 1), Position = UDim2.new(0, 8, 0, 26),
+    BackgroundColor3 = C.line, BorderSizePixel = 0, ZIndex = 11,
+}, main)
+
+local yPos = 34
+local function makeToggle(text, key)
+    local row = mk("TextButton", {
+        Size = UDim2.new(1, -16, 0, 24), Position = UDim2.new(0, 8, 0, yPos),
+        BackgroundColor3 = C.row, BorderSizePixel = 0, AutoButtonColor = false, Text = "", ZIndex = 11,
+    }, main)
+    mk("UICorner", { CornerRadius = UDim.new(0, 6) }, row)
+    mk("TextLabel", {
+        Size = UDim2.new(1, -52, 1, 0), Position = UDim2.new(0, 8, 0, 0),
+        BackgroundTransparency = 1, Text = text, TextColor3 = C.text,
+        Font = Enum.Font.GothamMedium, TextSize = 11, TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 12,
+    }, row)
+    local track = mk("Frame", {
+        Size = UDim2.fromOffset(28, 14), Position = UDim2.new(1, -36, 0.5, -7),
+        BackgroundColor3 = C.off, BorderSizePixel = 0, ZIndex = 12,
+    }, row)
+    mk("UICorner", { CornerRadius = UDim.new(1, 0) }, track)
+    local knob = mk("Frame", {
+        Size = UDim2.fromOffset(10, 10), Position = UDim2.new(0, 2, 0.5, -5),
+        BackgroundColor3 = Color3.new(1, 1, 1), BorderSizePixel = 0, ZIndex = 13,
+    }, track)
+    mk("UICorner", { CornerRadius = UDim.new(1, 0) }, knob)
+
+    local function refresh(animate)
+        local on = config[key]
+        local trackGoal = { BackgroundColor3 = on and C.accent or C.off }
+        local knobGoal = { Position = on and UDim2.new(1, -12, 0.5, -5) or UDim2.new(0, 2, 0.5, -5) }
+        if animate then
+            local ti = TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+            TweenService:Create(track, ti, trackGoal):Play()
+            TweenService:Create(knob, ti, knobGoal):Play()
+        else
+            track.BackgroundColor3 = trackGoal.BackgroundColor3
+            knob.Position = knobGoal.Position
+        end
+    end
+    refresh(false)
+    row.MouseButton1Click:Connect(function()
+        config[key] = not config[key]
+        refresh(true)
+        saveConfig()
+    end)
+    yPos = yPos + 28
+end
+
+makeToggle("Auto Farm", "autoMode")
+makeToggle("Kill Monsters", "killMonsters")
+makeToggle("ESP", "espEntities")
+makeToggle("Auto Items", "autoItems")
+makeToggle("Auto Heal", "autoHeal")
+
+local status = mk("TextLabel", {
+    Size = UDim2.new(1, -20, 0, 42), Position = UDim2.new(0, 10, 0, yPos + 2),
+    BackgroundTransparency = 1, Text = "Waiting...", TextColor3 = C.dim,
+    Font = Enum.Font.SourceSans, TextSize = 12, TextWrapped = true,
+    TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, ZIndex = 11,
+}, main)
+
+local info = mk("TextLabel", {
+    Size = UDim2.new(0.6, -10, 0, 14), Position = UDim2.new(0, 10, 0, yPos + 100),
+    BackgroundTransparency = 1, Text = "Floor ?", TextColor3 = C.dim,
+    Font = Enum.Font.GothamMedium, TextSize = 10, TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 11,
+}, main)
+
+mk("TextLabel", {
+    Size = UDim2.new(0.4, -10, 0, 14), Position = UDim2.new(0.6, 0, 0, yPos + 100),
+    BackgroundTransparency = 1, Text = "by Blot Jr.", TextColor3 = C.dim,
+    Font = Enum.Font.GothamMedium, TextSize = 10, TextXAlignment = Enum.TextXAlignment.Right, ZIndex = 11,
+}, main)
+
+-- facts block: always visible, separate from the status, changes every 15 seconds
+local FACTS = {
+    "Honey barely spoils: its low moisture and high acidity keep bacteria from growing.",
+    "Peanuts are legumes, not nuts, like peas and beans.",
+    "Botanically, a banana is a berry, but a strawberry is not.",
+    "Watermelon is about 92% water.",
+    "Chili peppers burn because of capsaicin, and birds can't feel it.",
+    "Apples float because about a quarter of their volume is air.",
+    "Pineapples take around two years to grow.",
+    "Carrots were originally purple or yellow, not orange.",
+    "A strawberry has roughly 200 seeds, all on the outside.",
+    "Almonds are the seeds of a fruit related to peaches.",
+    "A day on Venus is longer than its year.",
+    "A teaspoon of neutron star would weigh about a billion tons.",
+    "Sunlight takes about 8 minutes to reach Earth.",
+    "Jupiter's Great Red Spot is a storm that is wider than Earth.",
+    "A year on Mercury lasts only 88 Earth days.",
+    "Sound can't travel through space because there is no air to carry it.",
+    "Saturn is less dense than water, so it would float in a big enough bathtub.",
+    "Mars looks red because of iron oxide, or rust, in its soil.",
+    "The Moon drifts about 3.8 cm farther from Earth every year.",
+    "More than a million Earths could fit inside the Sun.",
+    "A day on Mars is only about 40 minutes longer than a day on Earth.",
+    "Octopuses have three hearts and blue blood.",
+    "A group of flamingos is called a flamboyance.",
+    "Crows can recognize human faces and remember them.",
+    "Wombat droppings are cube-shaped.",
+    "Sharks are older than trees.",
+    "Polar bears have black skin under their white-looking fur.",
+    "Dolphins sleep with one half of their brain at a time.",
+    "Hummingbirds can fly backwards and hover in place.",
+    "Elephants can recognize themselves in a mirror.",
+    "Cats have a third eyelid called the nictitating membrane.",
+    "A honeybee visits about 2 million flowers to make one pound of honey.",
+    "Some male penguins give pebbles to their mates.",
+    "Your stomach lining renews itself every few days.",
+    "Babies are born with about 300 bones; adults have 206.",
+    "The cornea has no blood vessels and takes oxygen straight from the air.",
+    "Your brain uses about 20% of your body's energy.",
+    "Tooth enamel is the hardest substance in the human body.",
+    "Your heart beats about 100,000 times a day.",
+    "Babies are born with kneecaps made of cartilage, not bone.",
+    "Any two people share about 99.9% of their DNA.",
+    "The first computer bug was a real moth, found in a Harvard computer in 1947.",
+    "The first website went online in 1991.",
+    "The QWERTY keyboard layout dates back to the 1870s.",
+    "The first webcam watched a coffee pot at Cambridge University.",
+    "Oxford University is older than the Aztec Empire.",
+    "Cleopatra lived closer to the Moon landing than to the building of the Great Pyramid.",
+    "The Great Pyramid of Giza was the tallest human-made structure for about 3,800 years.",
+    "Vikings are not known to have worn horned helmets in battle.",
+    "The shortest war in history, in 1896, lasted under an hour.",
+    "The Eiffel Tower grows up to 15 cm taller in summer heat.",
+    "Antarctica is the driest continent, technically a desert.",
+    "Lightning is about five times hotter than the surface of the Sun.",
+    "Russia spans 11 time zones.",
+    "Canada has more lakes than any other country.",
+    "Venice is built on roughly 118 small islands.",
+    "People float easily in the Dead Sea because it is so salty.",
+    "Greenland is the largest island in the world.",
+    "Light travels about 300,000 km every second.",
+    "Water expands when it freezes, which is why ice floats.",
+    "Sound travels about four times faster in water than in air.",
+    "Diamond and graphite are both made of pure carbon.",
+    "Glass is made mostly from melted sand.",
+    "A rainbow is really a full circle; from the ground you usually see only an arc.",
+}
+
+mk("Frame", {
+    Size = UDim2.new(1, -16, 0, 1), Position = UDim2.new(0, 8, 0, yPos + 47),
+    BackgroundColor3 = C.line, BorderSizePixel = 0, ZIndex = 11,
+}, main)
+
+local factLabel = mk("TextLabel", {
+    Size = UDim2.new(1, -20, 0, 44), Position = UDim2.new(0, 10, 0, yPos + 52),
+    BackgroundTransparency = 1, Text = "", TextColor3 = C.dim,
+    Font = Enum.Font.SourceSansItalic, TextSize = 12, TextWrapped = true,
+    TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, ZIndex = 11,
+}, main)
+
+task.spawn(function()
+    local i = math.random(#FACTS)
+    while gui.Parent do
+        factLabel.Text = FACTS[i]
+        i = i % #FACTS + 1
+        task.wait(15)
+    end
+end)
+
+makeDraggable(title, main)
+makeDraggable(openBtn, openBtn, function() main.Visible = not main.Visible end)
+
+-- номер этажа
+task.spawn(function()
+    local lastFloor
+    while gui.Parent do
+        task.wait(0.5)
+        local floor = workspace:FindFirstChild("CurrentFloor")
+        if floor ~= lastFloor then
+            lastFloor = floor
+            lastFloorScan = 0
+        end
+        local text = "lobby"
+        if floor then
+            local n = getFloorNumber()
+            text = n and tostring(n) or "?"
+        end
+        info.Text = "Floor " .. text .. ((floor ~= nil and isPanic()) and " - PANIC" or "")
+    end
+end)
+
+-- = MAIN LOOP: Pickups -> Generators -> Elevator =
+task.spawn(function()
+    local gateFloor, gateReady, gateStart = nil, false, 0
+    local wasOn = true
+    while gui.Parent do
+        task.wait(0.1)
+        -- pcall: любая ошибка не убивает цикл, а показывается в статусе
+        local ok, err = pcall(function()
+            if not config.autoMode then
+                wasOn = false
+                status.Text = "Auto Farm is OFF\nTurn it on to start"
+                return
+            end
+
+            -- при повторном включении сбрасываем всё накопленное состояние
+            if not wasOn then
+                wasOn = true
+                for _, t in ipairs({ filling, doneGens, stallCount, skippedItems, itemAttempts }) do
+                    for k in pairs(t) do t[k] = nil end
+                end
+                gateReady = false
+                gateStart = os.clock()
+            end
+
+            if not workspace:FindFirstChild("CurrentFloor") then
+                status.Text = "Lobby\nWaiting for the round to start"
+                return
+            end
+
+            local hrp = getHRP()
+            if not hrp then
+                status.Text = "No character\nWaiting for respawn"
+                return
+            end
+
+            -- в начале каждого этажа ничего не делаем, пока папка Monsters не очищена
+            local curFloor = workspace:FindFirstChild("CurrentFloor")
+            if curFloor ~= gateFloor then
+                gateFloor = curFloor
+                gateReady = false
+                gateStart = os.clock()
+            end
+            if config.killMonsters and not gateReady then
+                local folder = floorChild("Monsters")
+                if folder then
+                    for _, c in ipairs(folder:GetChildren()) do
+                        pcall(function() c:Destroy() end)
+                    end
+                    if #folder:GetChildren() == 0 then gateReady = true end
+                elseif os.clock() - gateStart > 10 then
+                    gateReady = true -- папки нет дольше 10 сек, не ждём вечно
+                end
+                if not gateReady then
+                    status.Text = "Clearing monsters...\nWaiting before start"
+                    return
+                end
+            end
+
+            -- 1. предметы (Data всегда приоритетен/доступен; остальное — при свободном слоте)
+            local dataList = getData()
+            if #dataList > 0 then
+                local target = dataList[1]
+                local isAlways = ALWAYS_PICKUP[target.Name] == true
+                local beforeCount = getInvCount()
+                safeTP(modelPos(target))
+                for _, d in ipairs(target:GetDescendants()) do
+                    if d:IsA("ProximityPrompt") and d.Enabled then
+                        pcall(function()
+                            d.MaxActivationDistance = 100
+                            fireproximityprompt(d)
+                        end)
+                    end
+                end
+                task.wait(0.08)
+                local afterCount = getInvCount()
+                local stillThere = target.Parent ~= nil
+                local invUnchanged = (not isAlways) and (beforeCount ~= nil and afterCount ~= nil and afterCount <= beforeCount)
+
+                if stillThere and (invUnchanged or (not isAlways and isInventoryFull())) then
+                    local tries = (itemAttempts[target] or 0) + 1
+                    itemAttempts[target] = tries
+                    if tries >= PICKUP_RETRY_LIMIT or (not isAlways and isInventoryFull()) then
+                        skippedItems[target] = os.clock() + PICKUP_COOLDOWN
+                        itemAttempts[target] = nil
+                    end
+                else
+                    itemAttempts[target] = nil
+                end
+
+                status.Text = "Collecting: " .. target.Name
+                    .. "\nItems left: " .. #dataList
+                    .. "\nTeleport > pick up"
+                return
+            end
+
+            -- 2. генераторы
+            local gens = getGenerators()
+            local left = {}
+            for _, g in ipairs(gens) do
+                if not isGenComplete(g) then left[#left + 1] = g end
+            end
+            local total = #gens
+            local done = total - #left
+
+            if isPanic() or (total > 0 and #left == 0) then
+                safeTP(ELEVATOR_POS)
+                spamInteract()
+                status.Text = (isPanic() and "PANIC! " or "") .. "Generators done (" .. done .. "/" .. total .. ")"
+                    .. "\nGoing to the elevator"
+                    .. "\nTeleport > interact"
+            elseif #left > 0 then
+                table.sort(left, function(a, b)
+                    return (valvePos(a) - hrp.Position).Magnitude < (valvePos(b) - hrp.Position).Magnitude
+                end)
+                local target = left[1]
+                if config.killMonsters then
+                    clearNearbyMonsters(valvePos(target), THREAT_RADIUS)
+                end
+                safeTP(valvePos(target))
+                instantFill(target)
+                status.Text = "Filling: " .. target.Name .. " (" .. fillOf(target) .. "%)"
+                    .. "\nGenerators: " .. done .. "/" .. total .. " done"
+                    .. "\nTeleport > extract > skillchecks"
+            else
+                status.Text = "Nothing to do\nNo items or generators found"
+            end
+        end)
+        if not ok then
+            status.Text = "Error (retrying):\n" .. tostring(err)
+            task.wait(1)
+        end
+    end
+end)
+
+print("Bosker's Dih v2.0 (demo) by Blot Jr. loaded")
